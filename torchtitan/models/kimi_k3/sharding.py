@@ -20,20 +20,13 @@ from torchtitan.models.common.decoder_sharding import (
     dense_activation_placement,
     dense_param_placement,
     dense_sequence_parallel_placement,
-    norm_sharding_config,
     residual_activation_placement,
+    tp_unsharded_weight_sharding_config,
 )
 
 
 DP = MeshAxisName.DP
 TP = MeshAxisName.TP
-
-
-def tp_unsharded_weight_sharding_config(*, token_sharded: bool) -> ShardingConfig:
-    """Keep the weight TP-unsharded: R when tokens are TP-sharded, for gradient reduction; otherwise I."""
-    return ShardingConfig(
-        state_shardings=norm_sharding_config(enable_sp=token_sharded).state_shardings
-    )
 
 
 def mla_attention_sharding_config(*, enable_sp: bool) -> ShardingConfig:

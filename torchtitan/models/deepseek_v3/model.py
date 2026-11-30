@@ -149,19 +149,19 @@ class DeepSeekV3Model(MTPDecoder):
             main_aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
             )
-        for layer in self.layers.values():
-            layer_attention_metadata = (
-                None
-                if attention_metadata is None
-                else attention_metadata.get(type(layer.attention.inner_attention))
-            )
-            h = layer(
-                h,
-                layer_attention_metadata,
-                positions,
-                padding_mask=padding_mask,
-                aux_loss_denominator=main_aux_loss_denominator,
-            )
+        h, block_residual_TND = self._forward_layers(
+            h,
+            positions,
+            attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominator=main_aux_loss_denominator,
+        )
+        if block_residual_TND is not None:
+            assert self.attn_res is not None
+            # Every MTP depth attends over the trunk's sources, its trailing
+            # partial block included (Megatron-LM's contract; the paper has no MTP).
+            block_residual_TND = torch.cat((block_residual_TND, h.unsqueeze(1)), dim=1)
+            h = self.attn_res(None, block_residual_TND)
 
         prev_depth_hidden = h
         h = self._pre_lm_head_norm_and_gather(h)
@@ -188,15 +188,27 @@ class DeepSeekV3Model(MTPDecoder):
                     if aux_loss_denominators is None
                     else aux_loss_denominators[depth]
                 )
-            prev_depth_hidden, mtp_output = layer(
-                mtp_input_embed,
-                prev_depth_hidden,
-                mtp_input_valid_mask,
-                layer_attention_metadata,
-                positions,
-                padding_mask=padding_mask,
-                aux_loss_denominator=aux_loss_denominator,
-            )
+            if block_residual_TND is None:
+                prev_depth_hidden, mtp_output = layer(
+                    mtp_input_embed,
+                    prev_depth_hidden,
+                    mtp_input_valid_mask,
+                    layer_attention_metadata,
+                    positions,
+                    padding_mask=padding_mask,
+                    aux_loss_denominator=aux_loss_denominator,
+                )
+            else:
+                prev_depth_hidden, mtp_output = layer(
+                    mtp_input_embed,
+                    prev_depth_hidden,
+                    block_residual_TND,
+                    mtp_input_valid_mask,
+                    layer_attention_metadata,
+                    positions,
+                    padding_mask=padding_mask,
+                    aux_loss_denominator=aux_loss_denominator,
+                )
             mtp_outputs.append(mtp_output)
 
         outputs = (h, *mtp_outputs)

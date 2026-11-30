@@ -6,11 +6,12 @@
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any
 
 import spmd_types as spmd
 import torch
+import torch_remat as remat
 from spmd_types import SpmdType
 
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
@@ -27,6 +28,12 @@ from torchtitan.models.common.attention import (
     SlidingWindowFlexInnerAttention,
     SlidingWindowVarlenInnerAttention,
 )
+from torchtitan.models.common.attention_residual import (
+    AttentionResidual,
+    DecoderAttentionResidual,
+    residual_norm_config,
+    residual_proj_config,
+)
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder_sharding import decoder_input_sharding
 from torchtitan.models.common.embedding import VocabParallelEmbedding
@@ -41,9 +48,17 @@ from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.observability.logging import warn_once
 
-__all__ = ["Decoder", "TransformerBlock"]
+__all__ = [
+    "AttnResTransformerBlock",
+    "Decoder",
+    "TransformerBlock",
+    "attention_residual_layers",
+]
 
 logger = logging.getLogger(__name__)
+
+# Shape suffixes:
+# T = packed tokens, D = model dimension, N = attention-residual entries.
 
 
 # TODO: we can unify the TransformerBlock impl across all models when
@@ -73,6 +88,186 @@ class TransformerBlock(Module):
         ffn_norm: Module.Config
 
 
+class AttnResTransformerBlock(TransformerBlock):
+    """Pre-norm block with Block Attention Residuals (``attention_residual.py``).
+
+    ``forward`` takes and returns the bank ``block_residual_TND`` of the token
+    embedding and the completed block sums. A block-start layer appends its
+    input, the previous block's completed sum, to the bank and starts a new
+    partial sum from its attention output; every other layer treats its input
+    as the running partial sum. Each sublayer reads its input from
+    ``attention_residual`` over the bank and the partial sum (paper eq. 6).
+
+    The attention is called as ``attention(x_TD, attention_metadata,
+    positions)`` and the feed-forward as ``DeepSeekV3TransformerBlock`` calls
+    them, so any block config of that shape can be rebuilt as this block
+    (``attention_residual_layers``).
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(TransformerBlock.Config):
+        block_start: bool
+        """Whether this layer opens a depth block, i.e. ``layer_id %
+        block_size == 0``; ``Decoder.Config`` checks the pattern."""
+        attention_res_norm: RMSNorm.Config | None
+        attention_res_proj: Linear.Config | None
+        """Both ``None`` only for the first layer of the model, whose attention
+        input is the token embedding alone: a softmax over one source is the
+        identity, so Kimi K3 gives it no parameters."""
+        ffn_res_norm: RMSNorm.Config
+        ffn_res_proj: Linear.Config
+        attention_residual: AttentionResidual.Config = field(
+            default_factory=AttentionResidual.Config
+        )
+
+        def __post_init__(self) -> None:
+            TransformerBlock.Config.__post_init__(self)
+            if (self.attention_res_norm is None) != (self.attention_res_proj is None):
+                raise ValueError(
+                    "attention_res_norm and attention_res_proj must both be set or "
+                    "both be None."
+                )
+
+    def __init__(self, config: Config):
+        super().__init__()
+        self.block_start = config.block_start
+        self.attention = config.attention.build()
+        self.feed_forward = config.feed_forward.build()
+        self.attention_norm = config.attention_norm.build()
+        self.ffn_norm = config.ffn_norm.build()
+        self.attention_res_norm = (
+            config.attention_res_norm.build()
+            if config.attention_res_norm is not None
+            else None
+        )
+        self.attention_res_proj = (
+            config.attention_res_proj.build()
+            if config.attention_res_proj is not None
+            else None
+        )
+        self.ffn_res_norm = config.ffn_res_norm.build()
+        self.ffn_res_proj = config.ffn_res_proj.build()
+        self.attention_residual = config.attention_residual.build()
+
+    def forward(
+        self,
+        x_TD: torch.Tensor,
+        block_residual_TND: torch.Tensor,
+        attention_metadata: AttentionMetadata | None,
+        positions: torch.Tensor | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominator: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        prefix_sum_TD, ffn_out_TD, block_residual_TND = self._sublayers(
+            x_TD,
+            block_residual_TND,
+            attention_metadata,
+            positions,
+            padding_mask=padding_mask,
+            aux_loss_denominator=aux_loss_denominator,
+        )
+        # Trailing add, always saved: it saves nothing for backward, so replay skips
+        # it and its inputs need no persisting, matching checkpoint early stop.
+        out_TD = remat.region(
+            torch.add, self.remat_region_name("ffn_residual"), recompute=False
+        )(prefix_sum_TD, ffn_out_TD)
+        return out_TD, block_residual_TND
+
+    def _sublayers(
+        self,
+        x_TD: torch.Tensor,
+        block_residual_TND: torch.Tensor,
+        attention_metadata: AttentionMetadata | None,
+        positions: torch.Tensor | None,
+        *,
+        padding_mask: torch.Tensor | None,
+        aux_loss_denominator: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Both aggregations and sublayers, up to the trailing add: the partial
+        sum after the attention, the feed-forward output and the bank. The MTP
+        block adds them with a bare op because its output aggregation follows."""
+        if self.block_start:
+            block_residual_TND = torch.cat(
+                (block_residual_TND, x_TD.unsqueeze(1)), dim=1
+            )
+            partial_block_TD = None
+        else:
+            partial_block_TD = x_TD
+
+        if self.attention_res_proj is None:
+            h_TD = x_TD
+        else:
+            assert self.attention_res_norm is not None
+            h_TD = self.attention_residual(
+                partial_block_TD,
+                block_residual_TND,
+                self.attention_res_proj,
+                self.attention_res_norm,
+            )
+        attn_out_TD = self.attention(
+            self.attention_norm(h_TD), attention_metadata, positions
+        )
+        # The residual add reads the attention output with bare ops.
+        remat.recompute_needs_tensor(attn_out_TD)
+        prefix_sum_TD = attn_out_TD if self.block_start else x_TD + attn_out_TD
+
+        h_TD = self.attention_residual(
+            prefix_sum_TD,
+            block_residual_TND,
+            self.ffn_res_proj,
+            self.ffn_res_norm,
+        )
+        if isinstance(self.feed_forward, MoE):
+            ffn_out_TD = self.feed_forward(
+                self.ffn_norm(h_TD),
+                padding_mask_T=padding_mask,
+                aux_loss_denominator=aux_loss_denominator,
+            )
+        else:
+            ffn_out_TD = self.feed_forward(self.ffn_norm(h_TD))
+        return prefix_sum_TD, ffn_out_TD, block_residual_TND
+
+
+def attention_residual_layers(
+    layers: list[TransformerBlock.Config],
+    *,
+    dim: int,
+    block_size: int,
+    eps: float,
+    enable_sp: bool,
+) -> list[AttnResTransformerBlock.Config]:
+    """Rebuild pre-norm block configs as ``AttnResTransformerBlock`` configs.
+
+    Every layer keeps its attention, feed-forward, norms, init and sharding and
+    gains the residual norms and zero-initialized ``D -> 1`` pseudo-queries of
+    its two aggregations; blocks of ``block_size`` layers, the paper's
+    S = 2 * block_size sublayers. Pair with ``decoder_attention_residual_config``
+    on the decoder.
+    """
+    if block_size < 1:
+        raise ValueError(f"block_size must be positive, got {block_size}.")
+    return [
+        AttnResTransformerBlock.Config(
+            **{f.name: getattr(layer, f.name) for f in fields(TransformerBlock.Config)},
+            block_start=layer_id % block_size == 0,
+            attention_res_norm=(
+                None
+                if layer_id == 0
+                else residual_norm_config(dim, eps=eps, enable_sp=enable_sp)
+            ),
+            attention_res_proj=(
+                None
+                if layer_id == 0
+                else residual_proj_config(dim, enable_sp=enable_sp)
+            ),
+            ffn_res_norm=residual_norm_config(dim, eps=eps, enable_sp=enable_sp),
+            ffn_res_proj=residual_proj_config(dim, enable_sp=enable_sp),
+        )
+        for layer_id, layer in enumerate(layers)
+    ]
+
+
 class Decoder(BaseModel):
     """Base class for autoregressive decoder-only language models.
 
@@ -95,8 +290,43 @@ class Decoder(BaseModel):
         # itself is handled by ``Decoder.__init__``, ``Decoder._parallelize``
         # and ``Decoder.init_states``.
         enable_weight_tying: bool = False
+        attn_res: DecoderAttentionResidual.Config | None = None
+        """Block Attention Residuals (``attention_residual.py``): the output
+        aggregation and block schedule of a decoder whose ``layers`` all come
+        from ``attention_residual_layers``. ``None`` keeps plain residuals.
+        Kimi K3 has its own wiring and keeps this ``None``."""
 
         def __post_init__(self) -> None:
+            attention_residual_layer_ids = [
+                layer_id
+                for layer_id, layer_config in enumerate(self.layers)
+                if isinstance(layer_config, AttnResTransformerBlock.Config)
+            ]
+            if self.attn_res is None:
+                if attention_residual_layer_ids:
+                    raise ValueError(
+                        "AttnResTransformerBlock layers require attn_res on the "
+                        "decoder config."
+                    )
+            else:
+                if len(attention_residual_layer_ids) != len(self.layers):
+                    raise ValueError(
+                        "attn_res requires every layer to be an "
+                        "AttnResTransformerBlock.Config (attention_residual_layers)."
+                    )
+                block_size = self.attn_res.block_size
+                for layer_id, layer_config in enumerate(self.layers):
+                    assert isinstance(layer_config, AttnResTransformerBlock.Config)
+                    if layer_config.block_start != (layer_id % block_size == 0):
+                        raise ValueError(
+                            f"layers[{layer_id}].block_start must be "
+                            f"{layer_id % block_size == 0} for block_size {block_size}."
+                        )
+                    if (layer_config.attention_res_proj is None) != (layer_id == 0):
+                        raise ValueError(
+                            "Only layers[0] aggregates nothing before its attention; "
+                            f"layers[{layer_id}] disagrees."
+                        )
             if self.enable_weight_tying:
                 # From ``_parallelize`` on, tok_embeddings uses lm_head's
                 # distributed weight, so both must declare the same layout.
@@ -301,12 +531,19 @@ class Decoder(BaseModel):
 
         self.norm = config.norm.build()
         self.lm_head = config.lm_head.build()
+        self.attn_res = config.attn_res.build() if config.attn_res is not None else None
 
         self.enable_weight_tying = config.enable_weight_tying
         if self.enable_weight_tying:
             self.tok_embeddings.weight = self.lm_head.weight
 
         self._tie_rope_caches()
+
+    def pipeline(self, **kwargs: Any):
+        if self.attn_res is not None:
+            # The bank would have to cross stages; Kimi K3 has its own cache for that.
+            raise ValueError("Pipeline parallelism is not supported with attn_res.")
+        return super().pipeline(**kwargs)
 
     def _parallelize(self, parallelism_context: ParallelismContext) -> None:
         super()._parallelize(parallelism_context)
@@ -409,19 +646,16 @@ class Decoder(BaseModel):
             aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
             )
-        for layer in self.layers.values():
-            layer_attention_metadata = (
-                None
-                if attention_metadata is None
-                else attention_metadata.get(type(layer.attention.inner_attention))
-            )
-            h = layer(
-                h,
-                layer_attention_metadata,
-                positions,
-                padding_mask=padding_mask,
-                aux_loss_denominator=aux_loss_denominator,
-            )
+        h, block_residual_TND = self._forward_layers(
+            h,
+            positions,
+            attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominator=aux_loss_denominator,
+        )
+        if block_residual_TND is not None:
+            assert self.attn_res is not None
+            h = self.attn_res(h, block_residual_TND)
 
         h = self._pre_lm_head_norm_and_gather(h)
 
@@ -432,6 +666,46 @@ class Decoder(BaseModel):
             return h
         output = self.lm_head(h) if self.lm_head is not None else h
         return output
+
+    def _forward_layers(
+        self,
+        h: torch.Tensor,
+        positions: torch.Tensor | None,
+        attention_metadata: AttentionMetadataMap | None,
+        *,
+        padding_mask: torch.Tensor | None,
+        aux_loss_denominator: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run the layers. With ``attn_res`` the layers are
+        ``AttnResTransformerBlock``s, the last pre-norm state is the trailing
+        partial block sum, and the bank of the embedding and the completed
+        block sums comes back with it for the output aggregation; otherwise
+        the bank is ``None``."""
+        block_residual_TND = None if self.attn_res is None else h.unsqueeze(1)[:, :0]
+        for layer in self.layers.values():
+            layer_attention_metadata = (
+                None
+                if attention_metadata is None
+                else attention_metadata.get(type(layer.attention.inner_attention))
+            )
+            if block_residual_TND is None:
+                h = layer(
+                    h,
+                    layer_attention_metadata,
+                    positions,
+                    padding_mask=padding_mask,
+                    aux_loss_denominator=aux_loss_denominator,
+                )
+            else:
+                h, block_residual_TND = layer(
+                    h,
+                    block_residual_TND,
+                    layer_attention_metadata,
+                    positions,
+                    padding_mask=padding_mask,
+                    aux_loss_denominator=aux_loss_denominator,
+                )
+        return h, block_residual_TND
 
     def _pre_lm_head_norm_and_gather(self, h: torch.Tensor) -> torch.Tensor:
         """Apply the root norm and gather its output to TP-``Replicate``.

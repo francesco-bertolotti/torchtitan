@@ -49,6 +49,7 @@ from torchtitan.models.common.decoder_sharding import (
     residual_activation_placement,
     rowwise_sharding_config,
     token_embedding_sharding_config,
+    tp_unsharded_weight_sharding_config,
 )
 from torchtitan.models.common.moe import QuantileBalancedTopKRouter
 from torchtitan.models.common.moe.sharding import (
@@ -91,7 +92,6 @@ from .sharding import (
     latent_routed_down_sharding_config,
     latent_routed_up_sharding_config,
     mla_attention_sharding_config,
-    tp_unsharded_weight_sharding_config,
 )
 from .vision_encoder import KimiK3VisionEncoder, KimiK3VisionProjector
 

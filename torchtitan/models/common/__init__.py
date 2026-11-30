@@ -37,7 +37,17 @@ from .attention import (
     VarlenAttentionMetadata,
     VarlenInnerAttention,
 )
-from .decoder import Decoder, TransformerBlock
+from .attention_residual import (
+    AttentionResidual,
+    decoder_attention_residual_config,
+    DecoderAttentionResidual,
+)
+from .decoder import (
+    attention_residual_layers,
+    AttnResTransformerBlock,
+    Decoder,
+    TransformerBlock,
+)
 from .embedding import VocabParallelEmbedding
 from .feed_forward import compute_ffn_hidden_dim, DenseFeedForward, FeedForward
 from .linear import ColumnParallelLinear, GroupedLinear, Linear, RowParallelLinear
@@ -51,6 +61,11 @@ from .rope import ComplexRoPE, CosSinRoPE, RoPE
 __all__ = [
     "AttentionMetadata",
     "AttentionMetadataMap",
+    "AttentionResidual",
+    "AttnResTransformerBlock",
+    "DecoderAttentionResidual",
+    "attention_residual_layers",
+    "decoder_attention_residual_config",
     "Conv1d",
     "Conv2d",
     "ComplexRoPE",
