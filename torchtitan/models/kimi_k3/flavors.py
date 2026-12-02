@@ -235,6 +235,27 @@ def _norm(
     )
 
 
+def attention_residual_norm(
+    dim: int, *, eps: float = 1e-5, enable_sp: bool
+) -> RMSNorm.Config:
+    """RMSNorm of one attention residual's keys; the weight stays TP-unsharded."""
+    return _norm(
+        dim,
+        eps,
+        sharding_config=tp_unsharded_weight_sharding_config(token_sharded=enable_sp),
+    )
+
+
+def attention_residual_proj(dim: int, *, enable_sp: bool) -> Linear.Config:
+    """One attention residual's ``D -> 1`` pseudo-query, zero-initialized."""
+    return linear(
+        dim,
+        1,
+        param_init=_RES_PROJ_INIT,
+        sharding_config=tp_unsharded_weight_sharding_config(token_sharded=enable_sp),
+    )
+
+
 def _feed_forward_config(
     *,
     dim: int,
@@ -643,22 +664,10 @@ def kimi_k3_config(
     norm_sharding = norm_sharding_config(enable_sp=enable_sp)
 
     def residual_norm() -> RMSNorm.Config:
-        return _norm(
-            dim,
-            sharding_config=tp_unsharded_weight_sharding_config(
-                token_sharded=enable_sp
-            ),
-        )
+        return attention_residual_norm(dim, enable_sp=enable_sp)
 
     def residual_proj() -> Linear.Config:
-        return linear(
-            dim,
-            1,
-            param_init=_RES_PROJ_INIT,
-            sharding_config=tp_unsharded_weight_sharding_config(
-                token_sharded=enable_sp
-            ),
-        )
+        return attention_residual_proj(dim, enable_sp=enable_sp)
 
     layers = []
     for layer_idx in range(num_layers):

@@ -30,6 +30,7 @@ from torchtitan.models.common.decoder_sharding import (
     token_id_placement,
 )
 from torchtitan.models.common.linear import maybe_gather_tp_input
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.multimodal import (
     add_zero_vision_dependency,
     build_dummy_vision_inputs,
@@ -44,7 +45,6 @@ from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 from .attention import KimiMLAAttention
-from .moe import KimiLatentMoE
 from .state_dict_adapter import KimiK3StateDictAdapter
 from .vision_encoder import KimiK3VisionEncoder
 
@@ -98,6 +98,10 @@ class KimiK3TransformerBlock(TransformerBlock):
     class Config(TransformerBlock.Config):
         layer_id: int
         attn_res_block_size: int
+        first_layer_in_block: bool | None = None
+        """Whether this layer closes the previous depth block and joins the stack; by
+        default ``layer_id % attn_res_block_size == 0``. A block outside the depth
+        schedule, such as an MTP depth, sets ``False``."""
         attention_res_norm: RMSNorm.Config | None
         attention_res_proj: Linear.Config | None
         ffn_res_norm: RMSNorm.Config
@@ -107,7 +111,11 @@ class KimiK3TransformerBlock(TransformerBlock):
     def __init__(self, config: Config):
         super().__init__()
         # A block's first layer closes the previous block and joins the stack.
-        self.first_layer_in_block = config.layer_id % config.attn_res_block_size == 0
+        self.first_layer_in_block = (
+            config.layer_id % config.attn_res_block_size == 0
+            if config.first_layer_in_block is None
+            else config.first_layer_in_block
+        )
         self.attention = config.attention.build()
         self.feed_forward = config.feed_forward.build()
         self.attention_norm = config.attention_norm.build()
@@ -176,7 +184,7 @@ class KimiK3TransformerBlock(TransformerBlock):
             self.ffn_res_norm,
         )
         h_TD = self.ffn_norm(h_TD)
-        if isinstance(self.feed_forward, KimiLatentMoE):
+        if isinstance(self.feed_forward, MoE):
             h_TD = self.feed_forward(
                 h_TD,
                 padding_mask_T=padding_mask,
